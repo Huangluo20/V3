@@ -1,16 +1,20 @@
 # coding=utf-8
 """
-价值蓝筹低波策略 —— 止盈优化实战版
+价值蓝筹低波策略 —— EP分位 + GLMSDI 市场状态 + 分批止盈版
 ============================================================
-核心优化：动态回撤止盈 + 分批止盈 + 止盈冷静期 + ROE年化修复
-改动均用 [NEW] / [FIX] 标注
+核心优化：
+  1. EP 截面分位替代静态股息率硬门槛（提升买入端胜率）
+  2. GLMSDI 市场宽度 + 5日动量确认替代 MA200（改善状态判断滞后）
+  3. 熊市保留 MA20 过滤（放宽容差），不再关闭趋势保护
+  4. 熊市不再截断持仓数量，改降总暴露至 30%
+  5. 删除三层利润锁定，降低止盈端过拟合
 """
 
 from __future__ import absolute_import
 
 import datetime
 import os
-
+import json
 import numpy as np
 import pandas as pd
 
@@ -18,124 +22,119 @@ from gm.api import *
 
 
 # ==========================================
-# 模块 0-A：上证50 行业映射（申万一级）
-# ==========================================
-INDUSTRY_MAP = {
-'SHSE.600519': '食品饮料',   # 贵州茅台
-'SZSE.000858': '食品饮料',   # 五粮液
-'SHSE.600809': '食品饮料',   # 山西汾酒
-'SHSE.603288': '食品饮料',   # 海天味业
-'SHSE.600887': '食品饮料',   # 伊利股份
-'SHSE.600036': '银行',       # 招商银行
-'SHSE.601398': '银行',       # 工商银行
-'SHSE.601988': '银行',       # 中国银行
-'SHSE.601288': '银行',       # 农业银行
-'SHSE.601166': '银行',       # 兴业银行
-'SHSE.601318': '非银金融',   # 中国平安
-'SHSE.600030': '非银金融',   # 中信证券
-'SHSE.601601': '非银金融',   # 中国太保
-'SHSE.601628': '非银金融',   # 中国人寿
-'SHSE.600276': '医药生物',   # 恒瑞医药
-'SHSE.603259': '医药生物',   # 药明康德
-'SHSE.600309': '基础化工',   # 万华化学
-'SHSE.601857': '石油石化',   # 中国石油
-'SHSE.600028': '石油石化',   # 中国石化
-'SHSE.601088': '煤炭',       # 中国神华
-'SHSE.600941': '通信',       # 中国移动
-'SHSE.601728': '通信',       # 中国电信
-'SHSE.601668': '建筑装饰',   # 中国建筑
-'SHSE.601390': '建筑装饰',   # 中国中铁
-'SHSE.601766': '机械设备',   # 中国中车
-'SHSE.600031': '机械设备',   # 三一重工
-'SHSE.600690': '家用电器',   # 海尔智家
-'SZSE.000333': '家用电器',   # 美的集团
-'SZSE.002594': '汽车',       # 比亚迪
-'SHSE.601633': '汽车',       # 长城汽车
-'SHSE.601012': '电力设备',   # 隆基绿能
-'SHSE.601816': '交通运输',   # 京沪高铁
-'SHSE.601888': '商贸零售',   # 中国中免
-'SHSE.601899': '有色金属',   # 紫金矿业
-'SHSE.600019': '钢铁',       # 宝钢股份
-'SHSE.600900': '公用事业',   # 长江电力
-'SHSE.601985': '公用事业',   # 中国核电
-'SHSE.601989': '国防军工',   # 中国重工
-}
-
-
-# ==========================================
 # 模块 1：初始化与调度
 # ==========================================
 def init(context):
     # ---- 策略基础参数 ----
-    context.pool_index = 'SHSE.000016'        # 上证50
-    context.lookback = 120                    # 波动率/回撤观察窗口(交易日)
+    context.pool_index = 'SHSE.000300'#000300/16上证50
+    context.lookback = 120
     context.holding_num = 4
     context.cash_buffer = 0.12
-    context.roe_min = 8.0                     # 加权ROE下限(%)，已自动年化适配季报
-    context.industry_max = 2                   # 同行业最多买2只
-    context.is_bear_market = True             # 默认开启熊市防御
-    context.last_algo_day = None        # 记录最近一次调仓检查的日期
-    context.last_risk_day = None        # 记录最近一次风控检查的日期
+    context.roe_min = 8.0
+    context.industry_max = 2
+    context.is_bear_market = True
+    context.last_algo_day = None
+    context.last_risk_day = None
 
-    # ---- 因子权重 ----
+    # ---- 因子权重（EP 纳入打分，dy 退出打分只做底线）----
     context.w_vol = 0.20
-    context.w_mdd = 0.25
+    context.w_mdd = 0.20
     context.w_roe = 0.20
-    context.w_dy = 0.15
-    context.w_trend = 0.20                    # 季线趋势权重
+    context.w_ep = 0.25
+    context.w_trend = 0.15
 
     # ---- 季线趋势参数 ----
     context.enable_quarter_trend = True
-    context.trend_quarters = 8                # 看最近 8 个"已走完"的季度
-    context.trend_min_slope = 0.10            # 8 个季度累计涨幅达到多少算"向上"
+    context.trend_quarters = 8
+    context.trend_min_slope = 0.10
 
     # ---- 基础风控参数 ----
-    context.stop_loss_hard = 0.12             # 硬止损：亏 12% 全卖
-    context.atr_stop_mult = 4.0               # ATR止损：跌破成本-4*ATR全卖
-    context.nav_stop = 0.0                    # 单笔亏损占净值比例止损，0=关闭
-    context.trail_trigger = 0.05              # 浮盈 > 8% 才启动移动止盈
-       # ---- 【完整参数化】动态止盈核心参数 ----
-    context.trail_atr = 3.0                   # 普通股ATR回撤倍数
-    context.strong_trail_atr = 4.5            # 强趋势股ATR回撤倍数
-    context.trail_floor = 0.02                # 止盈保本地板：最少保住2%利润
+    context.stop_loss_hard = 0.12
+    context.atr_stop_mult = 4.0
+    context.nav_stop = 0.0
+    context.trail_trigger = 0.05
 
-    # 动态回撤三档：浮盈越低，允许回撤越大
-    context.trail_pct_level1 = 0.10           # 浮盈<15%：允许10%回撤
-    context.trail_pct_level2 = 0.08           # 浮盈15%-30%：允许8%回撤
-    context.trail_pct_level3 = 0.06           # 浮盈>30%：允许6%回撤
-    context.strong_trail_extra = 0.02         # 强趋势股额外放宽的回撤幅度
+    # ---- 动态止盈核心参数 ----
+    context.trail_atr = 3.0
+    context.strong_trail_atr = 4.5
+    context.trail_floor = 0.02
 
-    # 阶梯利润锁定：浮盈越高，锁定比例越高
-    context.lock_pnl_ratio1 = 0.60            # 浮盈≥15%：锁定60%利润
-    context.lock_pnl_ratio2 = 0.70            # 浮盈≥25%：锁定70%利润
-    context.lock_pnl_ratio3 = 0.75            # 浮盈≥40%：锁定75%利润
+    context.trail_pct_level1 = 0.10
+    context.trail_pct_level2 = 0.08
+    context.trail_pct_level3 = 0.06
+    context.strong_trail_extra = 0.02
+
+    # 阶梯利润锁定已删除：trigger_line 仅由动态回撤 + ATR + 保本地板决定
 
     # ---- 分批止盈参数 ----
-    context.enable_partial_trail = True       # 开启分批止盈
-    context.trail_stage1_pnl = 0.25           # 第一档：浮盈25%触发
-    context.trail_stage1_ratio = 0.4          # 第一档：卖出40%仓位
-    context.trail_stage2_pnl = 0.40           # 第二档：浮盈40%触发
-    context.trail_stage2_ratio = 0.3          # 第二档：再卖30%（累计卖70%）
-    context.trail_cool_days = 5              # 完全止盈后冷却交易日数
+    context.enable_partial_trail = True
+    context.trail_stage1_pnl = 0.25
+    context.trail_stage1_ratio = 0.4
+    context.trail_stage2_pnl = 0.40
+    context.trail_stage2_ratio = 0.3
+    context.trail_cool_days = 5
 
+    # ---- 估值过滤参数（EP 分位替代静态股息率门槛）----
+    context.ep_min_percentile = 0.50
+    context.dy_floor_bear = 1.5
+    context.dy_floor_bull = 1.0
+    context.min_candidate_count = 4
+    context.enable_ma20_filter_auto = True   # 保留字段，但熊市不再关闭 MA20
+    context.ma20_tolerance = 0.98
 
     # ---- 状态变量 ----
     context.last_rebalance_month = None
-    context.pending_buy = None
+    context.pending_buy = []
     context.pending_ready = False
-    context.stop_sent = set()                 # 已发止损单的标的
-    context.cool_down_dict = {}               # {symbol: 'YYYY-MM-DD'} 标的冷却解禁日期
-    context.atr_dict = {}                     # {symbol: 买入时的ATR}
-    context.highest_price_dict = {}           # {symbol: 持仓期最高价}
-    context.trail_stage_dict = {}             # {symbol: 0/1/2} 止盈阶段：0=未触发/1=卖了第一档/2=卖了第二档
+    context.stop_sent = set()
+    context.cool_down_dict = {}
+    context.atr_dict = {}
+    context.highest_price_dict = {}
+    context.trail_stage_dict = {}
     context.subscribed = set()
     context.bt_start = context.now
     context.trend_dict = {}
     context.is_bottom_rebound = False
     context.rebound_added = False
-    context.enable_ma20_filter_auto = True    # MA20过滤开关，牛市开、熊市关
-    context.dy_min_hard = 3.0                 # 股息硬性门槛3%
-    context.min_candidate_count = 4           # 最少需要几只达标，不够就不买
+
+    # ========== 第一步：加载本地持久化状态 ==========
+    load_state(context)
+
+    # ========== 第二步：启动校准 - GLMSDI 刷新市场状态 ==========
+    try:
+        today = _today_str(context)
+        last_day = get_previous_n_trading_dates(exchange='SHSE', date=today, n=1)[0]
+        refresh_market_state(context, last_day)
+    except Exception as e:
+        print(f"【启动校准】市场状态刷新失败，保持原有状态: {e}")
+
+    # ---------- 第三步：启动校准 - 重建持仓跟踪数据 ----------
+    try:
+        positions = valid_positions()
+        for pos in positions:
+            sym = pos['symbol']
+            cost = float(pos.get('vwap', 0))
+            current_price = get_price(sym, _today_str(context)) or cost
+
+            atr = get_atr_20(sym, _today_str(context))
+            if atr:
+                context.atr_dict[sym] = atr
+
+            if sym not in context.highest_price_dict:
+                context.highest_price_dict[sym] = current_price
+
+            qt = quarter_trend(
+                sym, _today_str(context),
+                n_quarters=context.trend_quarters,
+                min_slope=context.trend_min_slope
+            )
+            context.trend_dict[sym] = qt.get('up_close', False) if qt else False
+
+        print(f"【启动校准】已同步 {len(positions)} 只持仓的风控跟踪数据")
+    except Exception as e:
+        print(f"【启动校准】持仓数据重建失败: {e}")
+
+    # ========== 定时调度任务 ==========
     schedule(schedule_func=algo,            date_rule='1d', time_rule='09:35:00')
     schedule(schedule_func=rebalance_buy,   date_rule='1d', time_rule='09:36:00')
     schedule(schedule_func=check_risk,      date_rule='1d', time_rule='14:50:00')
@@ -157,6 +156,12 @@ def data_selfcheck(context):
             symbols=[probe], fields='dy_ttm', trade_date=None, df=False))
     except Exception as e:
         print(f"!! 自检失败 stk_get_daily_valuation_pt: {e}")
+    try:
+        # [FIX] 补测 pe_ttm，EP 因子依赖此字段
+        print("自检 PE_TTM:", stk_get_daily_valuation_pt(
+            symbols=[probe], fields='pe_ttm', trade_date=None, df=False))
+    except Exception as e:
+        print(f"!! 自检失败 stk_get_daily_valuation_pt(pe_ttm): {e}")
 
 
 # ==========================================
@@ -196,25 +201,19 @@ def close_position(symbol):
 
 
 def close_position_partial(symbol, ratio):
-    """
-    【FIX 修复】部分平仓，卖出指定比例仓位，自动处理A股整手（100股整数倍）
-    ratio: 卖出比例 0~1
-    返回实际卖出金额
-    """
-    # 先获取全部持仓，再过滤出对应标的
+    """部分平仓，卖出指定比例仓位，自动处理A股整手（100股整数倍）"""
     all_pos = get_position() or []
     pos = None
     for p in all_pos:
         if p.get('symbol') == symbol and p.get('position_side') == PositionSide_Long:
             pos = p
             break
-    
+
     if not pos or pos.get('volume', 0) <= 0:
         return 0.0
-    
+
     total_volume = int(pos['volume'])
     sell_volume = int(total_volume * ratio)
-    # 向下取整到100股，不足100股则全卖
     sell_volume = max(0, sell_volume // 100 * 100)
     if sell_volume < 100:
         sell_volume = total_volume
@@ -230,11 +229,9 @@ def close_position_partial(symbol, ratio):
     return sell_volume * price
 
 
-
 def get_future_trading_date(start_date_str, n):
-    """【NEW】获取从起始日期开始第n个交易日的日期字符串，用于计算冷却期"""
+    """获取从起始日期开始第n个交易日的日期字符串"""
     try:
-        # 先取当月剩余交易日
         start_dt = datetime.datetime.strptime(start_date_str, '%Y-%m-%d')
         end_dt = start_dt + datetime.timedelta(days=60)
         dates = get_trading_dates(exchange='SHSE',
@@ -244,7 +241,6 @@ def get_future_trading_date(start_date_str, n):
             return str(dates[n])[:10]
     except Exception:
         pass
-    # 接口失败用自然日兜底：20个交易日≈30自然日
     return (datetime.datetime.strptime(start_date_str, '%Y-%m-%d')
             + datetime.timedelta(days=30)).strftime('%Y-%m-%d')
 
@@ -269,6 +265,60 @@ def get_atr_20(symbol, end_date):
         return None
 
 
+# ==========================================
+# [NEW] GLMSDI 市场宽度 + 状态刷新
+# ==========================================
+def calc_glmsdi(symbols, end_date, window=30):
+    """GLMSDI：收盘价高于自身30日均线的成分股比例（市场宽度）"""
+    above = 0
+    total = 0
+    for sym in symbols:
+        try:
+            bars = history_n(symbol=sym, frequency='1d', count=window,
+                             fields='close', adjust=ADJUST_PREV,
+                             end_time=end_date, df=False)
+            if not bars or len(bars) < window:
+                continue
+            closes = [float(b['close']) for b in bars]
+            ma = sum(closes) / window
+            if closes[-1] > ma:
+                above += 1
+            total += 1
+        except Exception:
+            continue
+    return above / total if total > 0 else 0.5
+
+
+def refresh_market_state(context, last_day):
+    """GLMSDI 市场宽度 + 5日动量确认，刷新 context.is_bear_market"""
+    try:
+        cons = stk_get_index_constituents(index=context.pool_index, trade_date=last_day)
+        symbols = list(cons['symbol']) if cons is not None and len(cons) > 0 else []
+    except Exception as e:
+        print(f"[市场状态] 成分股获取失败，保持原状态: {e}")
+        return
+
+    if not symbols:
+        print("[市场状态] 成分股为空，保持原状态")
+        return
+
+    glmsdi = calc_glmsdi(symbols, last_day)
+    is_bear = glmsdi < 0.35
+    # 宽度未极端恶化 + 5日动量转正 → 解除防御
+    if is_bear and glmsdi > 0.25:
+        try:
+            idx_bars = history_n(symbol=context.pool_index, frequency='1d', count=6,
+                                 fields='close', end_time=last_day, df=False)
+            if idx_bars and len(idx_bars) >= 6:
+                mom5 = float(idx_bars[-1]['close']) / float(idx_bars[0]['close']) - 1
+                if mom5 > 0.02:
+                    is_bear = False
+        except Exception:
+            pass
+    context.is_bear_market = is_bear
+    print(f"[市场状态] GLMSDI={glmsdi:.2f} → {'熊市防御' if is_bear else '正常仓位'}")
+
+
 def valid_positions():
     """过滤无效幽灵仓位"""
     out = []
@@ -290,6 +340,56 @@ def ensure_subscribed(context, symbols):
             context.subscribed.add(s)
     except Exception as e:
         print(f"订阅失败 {symbols}: {e}")
+
+
+# ==========================================
+# 状态持久化
+# ==========================================
+STATE_FILE = "strategy_state.json"
+
+
+def save_state(context):
+    state = {
+        "pending_buy": context.pending_buy,
+        "pending_ready": context.pending_ready,
+        "cool_down_dict": context.cool_down_dict,
+        "last_rebalance_month": context.last_rebalance_month,
+        "is_bear_market": context.is_bear_market,
+        "trail_stage_dict": context.trail_stage_dict,
+        "highest_price_dict": context.highest_price_dict,
+    }
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[状态保存] 失败: {e}")
+
+
+def load_state(context):
+    try:
+        if not os.path.exists(STATE_FILE):
+            return
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            state = json.load(f)
+
+        if "pending_buy" in state:
+            context.pending_buy = state["pending_buy"]
+        if "pending_ready" in state:
+            context.pending_ready = state["pending_ready"]
+        if "cool_down_dict" in state:
+            context.cool_down_dict = state["cool_down_dict"]
+        if "last_rebalance_month" in state:
+            context.last_rebalance_month = state["last_rebalance_month"]
+        if "is_bear_market" in state:
+            context.is_bear_market = state["is_bear_market"]
+        if "trail_stage_dict" in state:
+            context.trail_stage_dict = state["trail_stage_dict"]
+        if "highest_price_dict" in state:
+            context.highest_price_dict = state["highest_price_dict"]
+
+        print("[启动恢复] 已从本地加载历史状态")
+    except Exception as e:
+        print(f"[启动恢复] 状态文件读取失败，使用默认初始值: {e}")
 
 
 # ==========================================
@@ -336,6 +436,33 @@ def get_dividend_yield_pt(symbols, date_str):
                     out[sym] = float(v)
             except (TypeError, ValueError):
                 pass
+    return out
+
+
+# ==========================================
+# [NEW] EP（盈利收益率）获取
+# ==========================================
+def get_ep_map(symbols, date_str):
+    """获取 EP（盈利收益率 = 1/PE_TTM），PE≤0 的亏损股剔除"""
+    if not symbols:
+        return {}
+    try:
+        rows = stk_get_daily_valuation_pt(
+            symbols=symbols, fields='pe_ttm', trade_date=date_str, df=False
+        )
+    except Exception as e:
+        print(f"EP数据获取失败: {e}")
+        return {}
+    out = {}
+    for r in (rows or []):
+        sym = r.get('symbol')
+        pe = r.get('pe_ttm')
+        try:
+            pe = float(pe)
+            if pe > 0:
+                out[sym] = 1.0 / pe
+        except (TypeError, ValueError):
+            pass
     return out
 
 
@@ -440,10 +567,23 @@ def percentile_score(values, reverse=False):
     scores = (ranks - 1) / (n - 1)
     return {valid[i][0]: float(scores.iloc[i]) for i in range(n)}
 
+import csv
 
-def industry_of(symbol):
-    return INDUSTRY_MAP.get(symbol, '其他')
+_INDUSTRY_CACHE = None
 
+def get_sw1_industry(symbol):
+    """从本地 CSV 读取申万一级行业，免费版替代方案"""
+    global _INDUSTRY_CACHE
+    if _INDUSTRY_CACHE is None:
+        _INDUSTRY_CACHE = {}
+        try:
+            with open("industry_sw1.csv", "r", encoding="utf-8-sig") as f:
+                for row in csv.DictReader(f):
+                    _INDUSTRY_CACHE[row["symbol"]] = row["industry"]
+            print(f"[行业映射] 已加载 {len(_INDUSTRY_CACHE)} 条本地行业数据")
+        except FileNotFoundError:
+            print("[行业映射] industry_sw1.csv 不存在，行业上限将退化为无限制")
+    return _INDUSTRY_CACHE.get(symbol, "未知")
 
 def select_stocks(context, last_day):
     try:
@@ -474,16 +614,10 @@ def select_stocks(context, last_day):
     if not pool:
         return []
 
-    # ========== 第二层：MA20趋势过滤（自动牛熊切换） ==========
-    is_bear = getattr(context, 'is_bear_market', True)
+    # ========== 第二层：MA20 趋势过滤（熊市也保留，仅放宽容差）==========
+    tol = getattr(context, 'ma20_tolerance', 0.98)
     trend_filter_pool = []
     for sym in pool:
-        # 熊市模式自动跳过MA20过滤，不追短期趋势，优先基本面
-        if context.enable_ma20_filter_auto and is_bear:
-            trend_filter_pool.append(sym)
-            continue
-        
-        # 牛市模式保留MA20过滤，避免左侧接飞刀
         try:
             trend_bar = history_n(symbol=sym, frequency='1d', count=20,
                                   fields='close', adjust=ADJUST_PREV,
@@ -495,7 +629,7 @@ def select_stocks(context, last_day):
 
         current_price = float(trend_bar[-1]['close'])
         ma20 = sum(float(x['close']) for x in trend_bar) / 20.0
-        if current_price >= ma20:
+        if current_price >= ma20 * tol:
             trend_filter_pool.append(sym)
 
     if not trend_filter_pool:
@@ -514,11 +648,12 @@ def select_stocks(context, last_day):
         return []
     price_pool = [s for s, _ in vol_raw]
 
-    # 获取基本面数据
+    # 获取基本面数据（dy_map 只获取一次）
     fund = get_fundamentals_pt(price_pool, last_day)
     dy_map = get_dividend_yield_pt(price_pool, last_day)
+    ep_map = get_ep_map(price_pool, last_day)
 
-    # ========== 第三层：ROE硬门槛 + 年化处理 ==========
+    # ========== 第三层：ROE 硬门槛 + 年化处理 ==========
     roe_qualified = []
     roe_raw = []
     for sym in price_pool:
@@ -531,13 +666,12 @@ def select_stocks(context, last_day):
         except (TypeError, ValueError):
             continue
 
-        # ROE年化适配季报
         rpt_type = f.get('rpt_type', 4)
-        if rpt_type == 3:          # 一季报
+        if rpt_type == 3:
             roe = roe * 4
-        elif rpt_type == 5:        # 中报
+        elif rpt_type == 5:
             roe = roe * 2
-        elif rpt_type == 9:        # 三季报
+        elif rpt_type == 9:
             roe = roe * 4 / 3
 
         if roe >= context.roe_min:
@@ -548,19 +682,36 @@ def select_stocks(context, last_day):
         print("ROE 筛选后无候选（检查财务接口是否有权限/是否返回 0）")
         return []
 
-    # ========== 第三层补：股息率硬门槛（严格执行，不放宽） ==========
-    final_qualified = []
-    dy_raw_final = []
+    # ========== 第三层补：EP 分位 + 股息率底线 ==========
+    dy_floor = context.dy_floor_bear if getattr(context, 'is_bear_market', True) else context.dy_floor_bull
+    ep_candidates = []
     for sym in roe_qualified:
+        ep = ep_map.get(sym)
+        if ep is None:
+            continue
         dy = dy_map.get(sym)
-        if dy is not None and dy >= context.dy_min_hard:
-            final_qualified.append(sym)
-            dy_raw_final.append((sym, dy))
+        if dy is not None and dy < dy_floor:
+            continue
+        ep_candidates.append((sym, ep))
 
-    # 达标标的不足最低要求 → 直接返回空，本月不调仓、不买入
-    if len(final_qualified) < context.min_candidate_count:
-        print(f"股息率≥{context.dy_min_hard}% 标的不足{context.min_candidate_count}只（仅{len(final_qualified)}只），本月跳过调仓")
+    if len(ep_candidates) < context.min_candidate_count:
+        print(f"EP+股息底线后不足 {context.min_candidate_count} 只（仅{len(ep_candidates)}只），跳过本月")
         return []
+
+    # EP 截面分位：EP 越高（越便宜）得分越高
+    ep_vals = sorted(v for _, v in ep_candidates)
+    n_ep = len(ep_vals)
+    ep_scores = {}
+    for sym, ep in ep_candidates:
+        if n_ep <= 1:
+            ep_scores[sym] = 1.0
+        else:
+            ep_scores[sym] = sum(1 for v in ep_vals if v < ep) / (n_ep - 1)
+
+    final_qualified = [s for s, _ in ep_candidates
+                       if ep_scores[s] >= context.ep_min_percentile]
+    if len(final_qualified) < context.min_candidate_count:
+        final_qualified = [s for s, _ in ep_candidates]
 
     # ========== 第四层：多因子打分排序 ==========
     vol_score = percentile_score([(s, v) for s, v in vol_raw if s in final_qualified],
@@ -573,12 +724,9 @@ def select_stocks(context, last_day):
     scores = {'vol': vol_score, 'mdd': mdd_score, 'roe': roe_score}
     weights = {'vol': context.w_vol, 'mdd': context.w_mdd, 'roe': context.w_roe}
 
-    # 股息率因子：硬门槛后仍保留打分，区分高低
-    if len(dy_raw_final) >= max(3, len(final_qualified) // 3):
-        scores['dy'] = percentile_score(dy_raw_final, reverse=False)
-        weights['dy'] = context.w_dy
-    else:
-        print(f"股息率样本不足({len(dy_raw_final)}/{len(final_qualified)})，本次不参与打分")
+    # EP 因子直接使用第三层补算好的截面分位得分
+    scores['ep'] = {s: ep_scores.get(s, 0.0) for s in final_qualified}
+    weights['ep'] = context.w_ep
 
     # 季线趋势因子
     if context.enable_quarter_trend and context.w_trend > 0:
@@ -610,16 +758,16 @@ def select_stocks(context, last_day):
     return apply_industry_cap(context, ranked, last_day)
 
 
-
 # ==========================================
 # 模块 6：行业上限
 # ==========================================
 def apply_industry_cap(context, ranked, last_day):
+    """行业集中度限制：同申万一级行业最多持有 context.industry_max 只"""
     selected = []
     industry_count = {}
     for sym, score in ranked:
-        ind = industry_of(sym)
-        if ind != '其他' and industry_count.get(ind, 0) >= context.industry_max:
+        ind = get_sw1_industry(sym)
+        if ind != '未知' and industry_count.get(ind, 0) >= context.industry_max:
             continue
         selected.append(sym)
         industry_count[ind] = industry_count.get(ind, 0) + 1
@@ -640,7 +788,6 @@ def rebalance_sell(context, last_day):
         return
 
     today_str = _today_str(context)
-    # 【NEW】过滤冷却期内的标的，止盈/止损后一段时间内不买回
     filtered = []
     for s in to_buy:
         release_date = context.cool_down_dict.get(s)
@@ -654,10 +801,7 @@ def rebalance_sell(context, last_day):
         context.pending_ready = False
         return
 
-    # 熊市防御截断
-    if getattr(context, 'is_bear_market', True):
-        filtered = filtered[:2]
-        print(f"{context.now:%Y-%m-%d} 熊市防御：调仓名单截断至前 {len(filtered)} 只")
+    # 熊市不再截断持仓数量，改在 rebalance_buy 中降低总暴露
 
     context.pending_buy = filtered
     context.pending_ready = False
@@ -667,7 +811,7 @@ def rebalance_sell(context, last_day):
             close_position(p['symbol'])
             print(f"{context.now:%Y-%m-%d %H:%M} 卖出调出: {p['symbol']}")
 
-
+#买入
 def rebalance_buy(context):
     to_buy = getattr(context, 'pending_buy', None)
     if not to_buy:
@@ -683,23 +827,23 @@ def rebalance_buy(context):
 
     held = {p['symbol'] for p in valid_positions()}
     cash = context.account().cash
-    nav = float(cash.get('nav', 0) or 0)
+    nav = float(cash.get('nav', 0) or 0)   # 当前账户总资产（现金 + 股票市值）
     available = float(cash.get('available', 0) or 0)
 
-    # 动态仓位控制
+    # 动态仓位控制：熊市降总暴露，但不截断持仓数量
     is_bear = getattr(context, 'is_bear_market', True)
     if is_bear:
-        target_exposure = nav * 0.40
-        dynamic_holding_num = len(to_buy)
+        target_exposure = nav * 0.30
+        dynamic_holding_num = min(len(to_buy), context.holding_num)
     else:
-        target_exposure = nav * (1.0 - context.cash_buffer)
-        dynamic_holding_num = len(to_buy)
+        target_exposure = nav * (1.0 - context.cash_buffer)# 目标总仓位，牛市是总资产的88%
+        dynamic_holding_num = min(len(to_buy), context.holding_num)
     if dynamic_holding_num == 0:
         return
 
     hold_value = max(0.0, nav - available)
     budget = min(max(0.0, target_exposure - hold_value), available)
-    per_symbol = target_exposure / dynamic_holding_num
+    per_symbol = target_exposure / dynamic_holding_num   # 平分给每只股票的目标金额
 
     remain = budget
     for sym in to_buy:
@@ -716,7 +860,6 @@ def rebalance_buy(context):
         if spent <= 0:
             continue
 
-        # 【NEW】买入时重置止盈阶段与跟踪数据
         qt = quarter_trend(sym, _today_str(context),
                            n_quarters=context.trend_quarters,
                            min_slope=context.trend_min_slope)
@@ -752,7 +895,7 @@ def open_position_by_lots(context, symbol, target_cash):
 
 
 # ==========================================
-# 模块 8：日线风控（核心优化：动态回撤+分批止盈）
+# 模块 8：日线风控（动态回撤 + 分批止盈）
 # ==========================================
 def check_risk(context):
     """每天 14:50 执行风控检查"""
@@ -764,7 +907,6 @@ def check_risk(context):
     today_str = _today_str(context)
     held = {p['symbol'] for p in positions}
 
-    # 清理不在持仓中的标记
     for s in list(context.stop_sent):
         if s not in held:
             context.stop_sent.discard(s)
@@ -778,7 +920,6 @@ def check_risk(context):
         if sym in context.stop_sent:
             continue
 
-        # T+1 规则：当日买入不可卖出
         if int(pos.get('available', 0) or 0) <= 0:
             continue
 
@@ -793,7 +934,6 @@ def check_risk(context):
 
         pnl_ratio = (price - cost) / cost
 
-        # 更新持仓最高价
         highest = max(context.highest_price_dict.get(sym, price), price)
         context.highest_price_dict[sym] = highest
 
@@ -813,7 +953,6 @@ def check_risk(context):
         if hit_hard or hit_atr or hit_nav:
             close_position(sym)
             context.stop_sent.add(sym)
-            # 止损后冷却10个交易日
             context.cool_down_dict[sym] = get_future_trading_date(today_str, 10)
 
             reason = []
@@ -826,7 +965,7 @@ def check_risk(context):
             print(f"{context.now:%Y-%m-%d %H:%M} 触发卖出 {sym}: " + " & ".join(reason))
             continue
 
-        # ================= 2. 【参数化】动态回撤+分批移动止盈 =================
+        # ================= 2. 动态回撤 + 分批移动止盈 =================
         hit_trailing = False
         sell_ratio = 0.0
         new_stage = current_stage
@@ -834,7 +973,7 @@ def check_risk(context):
         if highest > cost * (1.0 + context.trail_trigger):
             max_pnl_ratio = (highest - cost) / cost
 
-            # ---------- 2.1 动态计算允许回撤幅度（全部从context读取） ----------
+            # ---------- 2.1 动态计算允许回撤幅度 ----------
             if max_pnl_ratio < 0.15:
                 base_trail_pct = context.trail_pct_level1
             elif max_pnl_ratio < 0.30:
@@ -842,77 +981,57 @@ def check_risk(context):
             else:
                 base_trail_pct = context.trail_pct_level3
 
-            # 强趋势股额外放宽回撤
             if is_strong_trend:
                 base_trail_pct += context.strong_trail_extra
 
-            # ATR回撤线
             atr_mult = context.strong_trail_atr if is_strong_trend else context.trail_atr
             atr_line = highest - atr_mult * atr if atr > 0 else 0
             pct_line = highest * (1 - base_trail_pct)
 
-            # 取更宽松的线（两条都跌破才触发），避免正常波动洗出
             trigger_line = min(atr_line, pct_line) if atr_line > 0 else pct_line
-            # 保本地板：绝不亏着卖
             trigger_line = max(trigger_line, cost * (1.0 + context.trail_floor))
 
-            # ---------- 2.2 阶梯利润锁定（全部从context读取） ----------
-            if max_pnl_ratio >= 0.15:
-                trigger_line = max(trigger_line, cost * (1.0 + max_pnl_ratio * context.lock_pnl_ratio1))
-            if max_pnl_ratio >= 0.25:
-                trigger_line = max(trigger_line, cost * (1.0 + max_pnl_ratio * context.lock_pnl_ratio2))
-            if max_pnl_ratio >= 0.40:
-                trigger_line = max(trigger_line, cost * (1.0 + max_pnl_ratio * context.lock_pnl_ratio3))
+            # ---------- 2.2 阶梯利润锁定已删除 ----------
+            # trigger_line 已由 2.1 的 max(ATR线, 回撤线, 保本地板) 确定
 
             # ---------- 2.3 分批止盈逻辑 ----------
             if context.enable_partial_trail:
-                # 阶段0：未触发过止盈
                 if current_stage == 0:
-                    # 达到第二档阈值，直接跳级卖70%
                     if max_pnl_ratio >= context.trail_stage2_pnl and price < trigger_line:
                         sell_ratio = context.trail_stage1_ratio + context.trail_stage2_ratio
                         new_stage = 2
                         hit_trailing = True
-                    # 达到第一档阈值，卖40%
                     elif max_pnl_ratio >= context.trail_stage1_pnl and price < trigger_line:
                         sell_ratio = context.trail_stage1_ratio
                         new_stage = 1
                         hit_trailing = True
 
-                # 阶段1：已卖第一档，剩余仓位用稍宽的止盈
                 elif current_stage == 1:
-                    # 剩余仓位回撤阈值放宽2%
                     stage2_trigger = max(trigger_line, highest * (1 - (base_trail_pct + 0.02)))
                     if max_pnl_ratio >= context.trail_stage2_pnl and price < stage2_trigger:
-                        # 再卖30%，剩30%
                         sell_ratio = context.trail_stage2_ratio / (1 - context.trail_stage1_ratio)
                         new_stage = 2
                         hit_trailing = True
-                    # 跌破成本线清仓剩余仓位
                     elif price <= cost * 1.01:
                         sell_ratio = 1.0
                         new_stage = 3
                         hit_trailing = True
 
-                # 阶段2：只剩30%鱼尾仓位，极宽止盈
                 elif current_stage == 2:
                     if price < highest * 0.85 or price <= cost * 1.01:
                         sell_ratio = 1.0
                         new_stage = 3
                         hit_trailing = True
 
-            # 不开分批止盈则一次性全卖
             else:
                 if price < trigger_line:
                     sell_ratio = 1.0
                     new_stage = 3
                     hit_trailing = True
 
-
         # ---------- 执行止盈 ----------
         if hit_trailing and sell_ratio > 0:
             if sell_ratio >= 1.0:
-                # 全卖：进入冷却期
                 close_position(sym)
                 context.stop_sent.add(sym)
                 context.cool_down_dict[sym] = get_future_trading_date(
@@ -920,7 +1039,6 @@ def check_risk(context):
                 print(f"{context.now:%Y-%m-%d %H:%M} 触发卖出 {sym}: "
                       f"移动止盈(最高{highest:.2f},现价{price:.2f},全仓止盈)")
             else:
-                # 部分卖：更新阶段，不进冷却期
                 close_position_partial(sym, sell_ratio)
                 context.trail_stage_dict[sym] = new_stage
                 print(f"{context.now:%Y-%m-%d %H:%M} 触发分批止盈 {sym}: "
@@ -928,7 +1046,7 @@ def check_risk(context):
 
 
 # ==========================================
-# 模块 9：主调度（月度调仓+牛熊判断）
+# 模块 9：主调度（月度调仓 + 市场状态）
 # ==========================================
 def is_first_trading_day(now_str):
     try:
@@ -957,26 +1075,11 @@ def algo(context):
         print(f"取上一交易日失败: {e}")
         return
 
-    # 大盘200日均线牛熊判断
+    # 市场状态：GLMSDI 宽度 + 短期动量确认
     try:
-        index_bars = history_n(symbol=context.pool_index, frequency='1d', count=200,
-                               fields='close', adjust=ADJUST_PREV,
-                               end_time=last_day, df=True)
-        is_bear_market = False
-        if index_bars is not None and len(index_bars) >= 200:
-            ma100 = index_bars['close'].mean()
-            current_index = index_bars['close'].iloc[-1]
-            if current_index < ma100:
-                is_bear_market = True
-                print(f"{now_str} 【警告】上证50 ({current_index:.2f}) 跌破 200日均线 ({ma100:.2f})，触发熊市防御！")
-            else:
-                print(f"{now_str} 【正常】上证50 在 200日均线之上，满仓运行。")
-        else:
-            is_bear_market = True
-            print(f"{now_str} 大盘均线数据不足200天，默认半仓防御运行。")
-        context.is_bear_market = is_bear_market
+        refresh_market_state(context, last_day)
     except Exception as e:
-        print(f"{now_str} 获取大盘均线失败，默认半仓防御运行: {e}")
+        print(f"{now_str} 市场状态刷新失败，默认防御: {e}")
         context.is_bear_market = True
 
     rebalance_sell(context, last_day)
@@ -1006,18 +1109,26 @@ def on_backtest_finished(context, indicator):
     except Exception as e:
         print(f"回测区间统计失败: {e}")
 
-    specs = (('pnl_ratio_annual', '年化收益', True),
-             ('max_drawdown', '最大回撤', True),
-             ('sharp_ratio', '夏普比率', False),
-             ('win_ratio', '胜率', True))
-    for key, label, is_pct in specs:
-        v = indicator.get(key)
-        if v is None:
-            continue
-        if is_pct:
-            print(f"{label}: {v * 100:.2f}%")
-        else:
-            print(f"{label}: {v:.2f}")
+        # 获取总收益率和回测天数，计算复利年化
+    total_return = indicator.get('pnl_ratio', 0.0)
+    bt_start = getattr(context, 'bt_start', context.now)
+    span_days = (context.now - bt_start).days
+    if span_days > 0:
+        # 复利年化公式：(1 + 总收益率) ^ (365 / 天数) - 1
+        compound_annual = (1.0 + total_return) ** (365.0 / span_days) - 1.0
+    else:
+        compound_annual = 0.0
+
+    print(f"累计收益率: {total_return * 100:.2f}%")
+    print(f"复利年化: {compound_annual * 100:.2f}%")
+    
+    mdd = indicator.get('max_drawdown', 0.0)
+    print(f"最大回撤: {-abs(mdd) * 100:.2f}%")
+
+    sharp = indicator.get('sharp_ratio', 0.0)
+    win = indicator.get('win_ratio', 0.0)
+    print(f"夏普比率: {sharp:.2f}")
+    print(f"胜率: {win * 100:.2f}%")
 
     print(f"开仓 {indicator.get('open_count', '-')} 笔 / "
           f"平仓 {indicator.get('close_count', '-')} 笔 / "
@@ -1026,15 +1137,13 @@ def on_backtest_finished(context, indicator):
 
 if __name__ == '__main__':
     _THIS_FILE = os.path.basename(__file__) if '__file__' in globals() else 'main.py'
- 
-    # ⚠ 不要把 token 写进代码/仓库：这个 token 等于你的账户凭证，请立刻重置。
+
     run(strategy_id=os.getenv('GM_STRATEGY_ID', ''),
         filename=_THIS_FILE,
-        mode=MODE_BACKTEST,#MODE_BACKTEST,MODE_LIVE
+        mode=MODE_BACKTEST,
         token=os.getenv('GM_TOKEN', ''),
-        # 回测参数建议显式写清楚，否则用的是默认值，结果不可复现
-        backtest_start_time='2021-01-01 08:00:00',
-        backtest_end_time='2024-12-31 16:00:00',
+        backtest_start_time='2022-01-01 08:00:00',
+        backtest_end_time='2026-11-10 16:00:00',
         backtest_initial_cash=1000000,
         backtest_commission_ratio=0.0002,
         backtest_slippage_ratio=0.0001,
